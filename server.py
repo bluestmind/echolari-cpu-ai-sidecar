@@ -188,19 +188,72 @@ def _run_native_asr(audio_path: str, language: str, align_text: str = "") -> dic
         return payload
 
     if info["engine"] == "whisper-cli":
-        cmd = [info["bin"], "-m", ASR_MODEL, "-f", audio_path, "-l", language or "auto", "-oj", "-of", audio_path]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=False)
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if proc.returncode != 0:
-            raise RuntimeError(f"whisper_cli_failed:{proc.stderr.strip()[:240]}")
-        json_path = audio_path + ".json"
-        text = ""
-        words: list[dict[str, Any]] = []
-        if os.path.exists(json_path):
-            data = json.load(open(json_path, "r", encoding="utf-8"))
-            segs = data.get("transcription", [])
-            text = " ".join(s.get("text", "").strip() for s in segs).strip()
-        return {"text": text, "language": language or "auto", "words": words, "elapsed_ms": elapsed_ms, "engine": "whisper-cli"}
+        threads = max(1, int(os.environ.get("OMP_NUM_THREADS", str(min(os.cpu_count() or 2, 4)))))
+        wav_path = audio_path
+        tmp_wav = None
+        if not audio_path.lower().endswith(".wav"):
+            tmp_wav = audio_path + ".16k.wav"
+            ff = subprocess.run(
+                ["ffmpeg", "-y", "-i", audio_path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", tmp_wav],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if ff.returncode == 0 and os.path.exists(tmp_wav):
+                wav_path = tmp_wav
+        elif shutil.which("ffmpeg"):
+            # Ensure 16kHz mono PCM for whisper.cpp
+            tmp_wav = audio_path + ".16k.wav"
+            ff = subprocess.run(
+                ["ffmpeg", "-y", "-i", audio_path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", tmp_wav],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if ff.returncode == 0 and os.path.exists(tmp_wav):
+                wav_path = tmp_wav
+
+        out_prefix = wav_path + ".out"
+        cmd = [
+            info["bin"], "-m", ASR_MODEL, "-f", wav_path,
+            "-l", language or "auto", "-t", str(threads),
+            "-ml", "1", "-oj", "-of", out_prefix,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=False)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            if proc.returncode != 0:
+                raise RuntimeError(f"whisper_cli_failed:{proc.stderr.strip()[:240]}")
+            json_path = out_prefix + ".json"
+            text_parts: list[str] = []
+            words: list[dict[str, Any]] = []
+            if os.path.exists(json_path):
+                data = json.load(open(json_path, "r", encoding="utf-8"))
+                for seg in data.get("transcription", []):
+                    tok = str(seg.get("text", "")).strip()
+                    if not tok:
+                        continue
+                    text_parts.append(tok)
+                    offs = seg.get("offsets") or {}
+                    words.append({
+                        "word": tok,
+                        "start_ms": int(offs.get("from", 0)),
+                        "end_ms": int(offs.get("to", 0)),
+                    })
+                try:
+                    os.unlink(json_path)
+                except OSError:
+                    pass
+            return {
+                "text": " ".join(text_parts).strip(),
+                "language": language or "auto",
+                "words": words,
+                "elapsed_ms": elapsed_ms,
+                "engine": "whisper-cli-avx512-vnni" if detect_simd() == "avx512_vnni" else "whisper-cli",
+                "model": os.path.basename(ASR_MODEL),
+            }
+        finally:
+            if tmp_wav and os.path.exists(tmp_wav):
+                try:
+                    os.unlink(tmp_wav)
+                except OSError:
+                    pass
 
     # faster-whisper CPU fallback
     from faster_whisper import WhisperModel
