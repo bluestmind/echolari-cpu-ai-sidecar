@@ -325,12 +325,22 @@ def _run_native_asr(audio_path: str, language: str, align_text: str = "") -> dic
             if os.path.exists(json_path):
                 data = json.load(open(json_path, "r", encoding="utf-8"))
                 for seg in data.get("transcription", []):
-                    tok = str(seg.get("text", "")).strip()
+                    raw_tok = str(seg.get("text", ""))
+                    tok = raw_tok.strip()
                     if not tok:
                         continue
-                    text_parts.append(tok)
                     offs = seg.get("offsets") or {}
-                    words.append({"word": tok, "start_ms": int(offs.get("from", 0)), "end_ms": int(offs.get("to", 0))})
+                    st_ms = int(offs.get("from", 0))
+                    en_ms = int(offs.get("to", 0))
+                    # In whisper.cpp (-ml 1), subword continuations lack a leading space.
+                    starts_new_word = raw_tok.startswith(" ") or not words
+                    is_punct = all(not ch.isalnum() for ch in tok)
+                    if words and (is_punct or (not starts_new_word and not tok.startswith("["))):
+                        words[-1]["word"] += tok
+                        words[-1]["end_ms"] = max(words[-1]["end_ms"], en_ms)
+                    else:
+                        words.append({"word": tok, "start_ms": st_ms, "end_ms": en_ms})
+                text_parts = [w["word"] for w in words]
                 try:
                     os.unlink(json_path)
                 except OSError:
